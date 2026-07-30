@@ -34,6 +34,8 @@ export default function Home() {
   const recognitionRef = useRef<any>(null);
   const continuousListeningRef = useRef(continuousListening);
   const messagesRef = useRef(messages);
+  const isLoadingRef = useRef(isLoading);
+  const submittingRef = useRef(false);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -52,9 +54,21 @@ export default function Home() {
     messagesRef.current = messages;
   }, [messages]);
 
+  useEffect(() => {
+    isLoadingRef.current = isLoading;
+  }, [isLoading]);
+
   // Handle auto-submit from speech recognition with fresh state
   const handleAutoSubmit = async (text: string) => {
-    if (!text.trim() || isLoading) return;
+    if (!text.trim()) return;
+    // Guard against re-entrancy: both a live submit and any active request.
+    // We can't rely on React state here because this is called from a
+    // once-bound SpeechRecognition handler whose closure captures stale state.
+    if (submittingRef.current || isLoadingRef.current) {
+      console.log('handleAutoSubmit skipped: already submitting/loading');
+      return;
+    }
+    submittingRef.current = true;
 
     console.log('handleAutoSubmit called with:', text);
     console.log('Current continuous listening:', continuousListeningRef.current);
@@ -70,6 +84,7 @@ export default function Home() {
     setMessages((prev) => [...prev, userMessage]);
     setInput('');
     setIsLoading(true);
+    isLoadingRef.current = true;
 
     try {
       const response = await fetch('/api/chat', {
@@ -120,6 +135,8 @@ export default function Home() {
       await speakText(errorMsg);
     } finally {
       setIsLoading(false);
+      isLoadingRef.current = false;
+      submittingRef.current = false;
     }
   };
 
@@ -166,13 +183,14 @@ export default function Home() {
             console.log('Continuous listening ref:', continuousListeningRef.current);
             if (fullText && continuousListeningRef.current) {
               setInput(fullText);
-              // Stop listening while we process
-              recognition.stop();
-              // Auto-submit after a brief delay
-              setTimeout(() => {
-                console.log('Auto-submitting message:', fullText);
-                handleAutoSubmit(fullText);
-              }, 500);
+              // Stop listening while we process, then submit immediately.
+              try {
+                recognition.stop();
+              } catch (e) {
+                console.log('Error stopping recognition before submit:', e);
+              }
+              console.log('Auto-submitting message:', fullText);
+              handleAutoSubmit(fullText);
             }
           }
         };
@@ -180,6 +198,13 @@ export default function Home() {
         recognition.onerror = (event: any) => {
           console.error('Speech recognition error:', event.error);
           setIsListening(false);
+          // Fatal permission errors: bail out of continuous mode so the
+          // restart effect doesn't spin in a retry loop.
+          if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+            setContinuousListening(false);
+            continuousListeningRef.current = false;
+            alert('Microphone access was blocked. Continuous listening disabled.');
+          }
         };
 
         recognition.onend = () => {
@@ -241,36 +266,11 @@ export default function Home() {
   }, [continuousListening, isSpeaking, isListening, isLoading]);
 
   const startRecording = async () => {
+    // Push-to-talk only. Continuous listening uses the Web Speech API path.
     try {
-      // If we already have a stream in continuous mode, just start a new recording
-      if (continuousListening && streamRef.current) {
-        const mediaRecorder = new MediaRecorder(streamRef.current);
-        mediaRecorderRef.current = mediaRecorder;
-        chunksRef.current = [];
-
-        mediaRecorder.ondataavailable = (e) => {
-          chunksRef.current.push(e.data);
-        };
-
-        mediaRecorder.onstop = async () => {
-          const audioBlob = new Blob(chunksRef.current, { type: 'audio/webm' });
-          await transcribeAudio(audioBlob);
-          
-          // In continuous mode, restart recording after transcription (unless speaking)
-          if (continuousListening && !isSpeaking) {
-            setTimeout(() => startRecording(), 100);
-          }
-        };
-
-        mediaRecorder.start();
-        setIsRecording(true);
-        return;
-      }
-
-      // Initial setup - get the stream
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
-      
+
       const mediaRecorder = new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
       chunksRef.current = [];
@@ -282,15 +282,8 @@ export default function Home() {
       mediaRecorder.onstop = async () => {
         const audioBlob = new Blob(chunksRef.current, { type: 'audio/webm' });
         await transcribeAudio(audioBlob);
-        
-        // In continuous mode, restart recording after transcription (unless speaking)
-        if (continuousListening && !isSpeaking) {
-          setTimeout(() => startRecording(), 100);
-        } else if (!continuousListening) {
-          // Clean up stream if not in continuous mode
-          stream.getTracks().forEach((track) => track.stop());
-          streamRef.current = null;
-        }
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
       };
 
       mediaRecorder.start();
@@ -349,10 +342,9 @@ export default function Home() {
     try {
       console.log('Sending text to speech API:', text);
 
-      // Stop speech recognition while AI is speaking
-      if (isListening) {
-        stopSpeechRecognition();
-      }
+      // Stop speech recognition while AI is speaking. stop() is safe to call
+      // even if recognition isn't currently running, so don't gate on state.
+      stopSpeechRecognition();
       // Also stop recording if using mic button
       if (isRecording) {
         stopRecording();

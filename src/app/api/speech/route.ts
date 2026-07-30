@@ -1,11 +1,20 @@
 import { NextResponse } from 'next/server';
 import OpenAI from 'openai';
+import { rateLimit, sameOrigin } from '../../../lib/api-guard';
 
 const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
+// tts-1 rejects input over 4096 characters, and TTS is billed per character.
+const MAX_TTS_CHARS = 4096;
+// whisper-1 rejects uploads over 25MB.
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+
 export async function POST(request: Request) {
+  const blocked = sameOrigin(request) ?? rateLimit(request, 'speech', 15);
+  if (blocked) return blocked;
+
   try {
     const contentType = request.headers.get('content-type') || '';
 
@@ -19,6 +28,13 @@ export async function POST(request: Request) {
           return NextResponse.json(
             { error: 'No audio file provided' },
             { status: 400 }
+          );
+        }
+
+        if (file.size > MAX_AUDIO_BYTES) {
+          return NextResponse.json(
+            { error: 'Audio file is too large' },
+            { status: 413 }
           );
         }
 
@@ -42,10 +58,17 @@ export async function POST(request: Request) {
         const requestData = await request.json();
         const text = requestData.text;
 
-        if (!text) {
+        if (!text || typeof text !== 'string') {
           return NextResponse.json(
             { error: 'No text provided' },
             { status: 400 }
+          );
+        }
+
+        if (text.length > MAX_TTS_CHARS) {
+          return NextResponse.json(
+            { error: 'Text is too long to synthesize' },
+            { status: 413 }
           );
         }
 
